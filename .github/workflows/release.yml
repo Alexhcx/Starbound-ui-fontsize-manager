@@ -1,0 +1,131 @@
+name: Build & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*.*.*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build dbghelp.dll (MSVC x64 /MT + MASM)
+        shell: cmd
+        run: build.bat
+
+      - name: Verify DLL architecture, dependencies, and 252 exports
+        shell: pwsh
+        run: |
+          $vcvars = $null
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+            if ($vsPath) {
+              $cand = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+              if (Test-Path $cand) { $vcvars = $cand }
+            }
+          }
+          if (-not $vcvars) {
+            foreach ($p in @(
+              "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat",
+              "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+              "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
+              "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+            )) {
+              if (Test-Path $p) { $vcvars = $p; break }
+            }
+          }
+          if (-not $vcvars) { throw "vcvars64.bat nao encontrado." }
+
+          $dump = cmd /c "`"$vcvars`" >nul && dumpbin /nologo /headers /exports /dependents build\dbghelp.dll" | Out-String
+
+          if ($dump -notmatch '8664 machine \(x64\)') {
+            throw "Esperado binario x64 (8664)."
+          }
+          if ($dump -notmatch '252 number of names') {
+            throw "Esperado 252 exports nomeados em dbghelp.dll."
+          }
+          foreach ($sym in @('SymInitializeW', 'MiniDumpWriteDump', 'StackWalk64', 'SymInitialize')) {
+            if ($dump -notmatch "\b$sym\b") {
+              throw "Export obrigatorio ausente: $sym"
+            }
+          }
+          if ($dump -match '(MSVCP|VCRUNTIME|api-ms-win-crt)') {
+            throw "DLL nao esta autocontida (/MT): dependencia externa de CRT detectada."
+          }
+
+          Write-Host "Validacao OK: x64, 252 exports, autocontida (/MT)."
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $env:GITHUB_REF_NAME
+          } else {
+            "dev-$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+          echo "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+
+          New-Item -ItemType Directory -Force -Path "dist\stage" | Out-Null
+          Copy-Item "build\dbghelp.dll" "dist\stage\dbghelp.dll"
+          Copy-Item "README.md" "dist\stage\README.md"
+
+          $hash = (Get-FileHash "dist\stage\dbghelp.dll" -Algorithm SHA256).Hash.ToLower()
+          "$hash  dbghelp.dll" | Out-File -Encoding ascii "dist\stage\SHA256SUMS.txt"
+
+          $zipName = "Starbound-UI-Font-Scaler-$version-win64.zip"
+          $zipPath = "dist\$zipName"
+          Compress-Archive -Path "dist\stage\*" -DestinationPath $zipPath -Force
+          echo "RELEASE_ZIP=$zipPath" >> $env:GITHUB_ENV
+          Write-Host "Pacote criado: $zipPath (SHA256 dbghelp.dll: $hash)"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Starbound-UI-Font-Scaler-${{ env.RELEASE_VERSION }}-win64
+          path: ${{ env.RELEASE_ZIP }}
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $zip = $env:RELEASE_ZIP
+          $notes = @"
+          ## Starbound UI & Font Scaler ($tag)
+
+          Extensão nativa para **Starbound Vanilla 1.4.4 (`win64/starbound.exe`)** com controle independente da escala da UI e do tamanho das fontes em tempo real.
+
+          ### Instalação
+          1. Baixe e extraia ``$(Split-Path $zip -Leaf)``.
+          2. Copie ``dbghelp.dll`` para a pasta ``win64\`` do Starbound (ex.: ``D:\SteamLibrary\steamapps\common\Starbound\win64\``).
+          3. Inicie o Starbound normalmente pela Steam.
+
+          ### Atalhos padrão
+          - ``Ctrl + F7`` / ``Ctrl + F8``: diminuir / aumentar escala da UI (``Auto``, ``1x``–``4x``)
+          - ``Ctrl + F9`` / ``Ctrl + F10``: diminuir / aumentar tamanho das fontes (``-5%`` / ``+5%``)
+          - ``Ctrl + F6``: resetar (``UI: Auto``, ``Fonte: 100%``)
+          - ``Ctrl + F5``: recarregar ``ui_scaler.ini``
+          "@
+
+          $notesFile = "dist\release_notes.md"
+          $notes | Out-File -Encoding utf8 $notesFile
+
+          gh release create $tag $zip "dist\stage\SHA256SUMS.txt" `
+            --title "Starbound UI & Font Scaler $tag" `
+            --notes-file $notesFile
