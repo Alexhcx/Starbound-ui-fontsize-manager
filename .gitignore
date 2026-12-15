@@ -1,0 +1,17 @@
+# Build outputs
+build/
+out/
+.vs/
+CMakeUserPresets.json
+
+# Compiled binaries & intermediate files
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.dll
+
+# Runtime logs and local configs
+*.log
+ui_scaler.ini
